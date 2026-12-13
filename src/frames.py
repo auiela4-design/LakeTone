@@ -3,8 +3,7 @@ import ctypes as c
 from ctypes import wintypes as w
 import os
 import psutil
-import palette
-from adapters import colorref, tailored
+from adapters import colorref
 import targets as t
 
 u32=c.windll.user32
@@ -20,8 +19,11 @@ dwm.DwmSetWindowAttribute.restype=c.c_long
 SKIP={"logonui.exe","lockapp.exe","credentialuibroker.exe","consent.exe","securityhealthsystray.exe",
       "sechealthui.exe","taskmgr.exe","systemsettings.exe","winlogon.exe","chatgpt.exe",
       "shellexperiencehost.exe","textinputhost.exe","searchhost.exe","startmenuexperiencehost.exe",
-      "laketone.exe","applicationframehost.exe","keepass.exe","keepassxc.exe","1password.exe",
-      "bitwarden.exe","avpui.exe","avp.exe","kaspersky.exe"}
+      "inhue.exe","laketone.exe","applicationframehost.exe","keepass.exe","keepassxc.exe","1password.exe",
+      "bitwarden.exe","avpui.exe","avp.exe","kaspersky.exe","dashlane.exe","nordpass.exe",
+      "keeper.exe","lastpass.exe","protonpass.exe","proton pass.exe","enpass.exe",
+      "authenticator.exe","credentialuihost.exe","useraccountcontrolsettings.exe",
+      "windowssecurity.exe","securityhealthhost.exe","passwordsafe.exe","pwsafe.exe"}
 def handle_pid(h):
     pid=w.DWORD()
     u32.GetWindowThreadProcessId(h,c.byref(pid))
@@ -38,7 +40,6 @@ def set_colors(h,colors):
 class Frames:
     def __init__(self):
         self.assigned={}
-        self.cache={}
         self.excluded=set()
 
     def on_event(self,p,options):
@@ -57,10 +58,8 @@ class Frames:
         if not p or t.high_contrast():
             self.restore()
             return 0
-        key=palette.signature(p)
-        if key!=getattr(self,"key",None):
-            self.cache.clear()
-            self.key=key
+        d=p[p["mode"]]
+        colors=tuple(colorref(d[role]) for role in ("border","panel","ink"))
         seen=set()
         @callback
         def visit(h,param):
@@ -79,24 +78,17 @@ class Frames:
                     return True
                 seen.add(h)
                 previous=self.assigned.get(h)
-                if previous and previous[:2]==(pid,key):
+                if previous and previous[:2]==(pid,colors):
                     return True
                 proc=psutil.Process(pid)
                 name=proc.name().lower()
                 if name in SKIP or proc.username()!=psutil.Process().username():
                     return True
-                if name not in self.cache:
-                    variant={"explorer.exe":"obs","qq.exe":"git","wechat.exe":"terminal",
-                             "weixin.exe":"terminal","code.exe":"idle","chrome.exe":"chrome",
-                             "msedge.exe":"antigravity","winword.exe":"office","excel.exe":"git",
-                             "powerpnt.exe":"verge"}.get(name,"window/"+name)
-                    d=tailored(p,variant)[p["mode"]]
-                    self.cache[name]=tuple(colorref(d[x]) for x in ("accent","panel","ink"))
                 if "window/"+name in self.excluded:
                     return True
-                accepted=set_colors(h,self.cache[name])
+                accepted=set_colors(h,colors)
                 if accepted:
-                    self.assigned[h]=(pid,key,accepted)
+                    self.assigned[h]=(pid,colors,accepted)
             except (OSError,psutil.Error,ValueError):
                 pass
             return True

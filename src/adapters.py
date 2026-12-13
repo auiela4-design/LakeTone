@@ -1,14 +1,13 @@
 """Theme adapters for programs installed on this PC. Only appearance fields are managed."""
 import json
+from functools import lru_cache
 import os
 import re
 import logging
-import hashlib
+from evidence import Result, proof
 from pathlib import Path
-from xml.etree import ElementTree as ET
 import psutil
 import yaml
-from materialyoucolor.hct.hct import Hct
 import palette
 import targets as t
 
@@ -16,34 +15,25 @@ LOCAL=Path(os.environ["LOCALAPPDATA"])
 ROAM=Path(os.environ["APPDATA"])
 USER=Path.home()
 LABELS={
-    "codex":("ChatGPT / Codex","窗口、文字、强调与差异标记"),
-    "terminal":("Windows Terminal","光标、选区与 ANSI 16 色"),
+    "codex":("Codex 桌面配色","仅独立配色配置 · 不改 ChatGPT 聊天背景"),
+    "terminal":("Windows Terminal","场景背景、光标与 ANSI 16 色"),
     "obs":("OBS Studio","预览区、停靠面板、按钮与列表"),
-    "git":("Git Bash","背景、光标与终端色表"),
+    "git":("Git Bash / mintty","终端色表 · 开启画面联动后附场景"),
     "console":("CMD / Windows PowerShell","经典控制台背景与字符色表"),
     "idle":("Python IDLE","语法高亮、选区、行号与输出"),
     "flclash":("FlClash","Material 主题主色"),
     "verge":("Clash Verge","侧栏、文字、操作色与状态色"),
     "antigravity":("Antigravity","原生背景、文字和强调色"),
     "powertoys":("PowerToys","FancyZones 分区与聚光灯"),
-    "chrome":("Google Chrome","系统强调色与窗口叠色"),
+    "chrome":("Google Chrome","仅系统配色 · 新标签页图片需手动加载主题"),
     "office":("Word / Excel / PowerPoint","可选的文档配色，不修改现有文件"),
     "windows":("Windows","应用底色、任务栏与系统强调色"),
     "frames":("其他桌面应用","系统绘制的标题栏、文字与边框"),
 }
-RATIOS={"terminal":(-6,-1,1.03),"console":(-8,1,1.25),"git":(-13,1,1.19),
-        "idle":(9,2,1.14),"obs":(4,0,1.06),"verge":(10,1,1.25),
-        "antigravity":(-4,0,1.18),"flclash":(-6,0,1.16),"powertoys":(8,0,1.1),
-        "office":(0,0,1),"chrome":(0,0,1)}
+
 def tailored(p,name):
-    if name.startswith(("auto/","window/")):
-        h=hashlib.blake2s(name.casefold().encode(),digest_size=4).digest()
-        delta,bias,gain=h[0]/9-14,h[1]%4-1,1+h[2]/640
-    elif name not in RATIOS:
-        return p
-    else:
-        delta,bias,gain=RATIOS[name]
-    return palette.scheme(p,delta,bias,gain)
+    """All adapters consume the same wallpaper palette."""
+    return p
 
 def rgb(value):
     return bytes.fromhex(value[1:])
@@ -56,7 +46,7 @@ def antigravity_surfaces(p):
     for mode in ("dark","light"):
         colors=p[mode]
         prefix="userSettings.customThemeSeeds"+mode.title()+"."
-        fields[prefix+"background"]=blend(colors["surface"],colors["selection"],.30)
+        fields[prefix+"background"]=colors["surface"]
         fields[prefix+"foregroundOverride"]=colors["ink"]
         fields[prefix+"preset"]=""
     return fields
@@ -78,24 +68,26 @@ def console(p):
     return {k+"|"+name:value for k in keys for name,value in colors.items()}
 
 def obs(p):
-    seed=Hct.from_int(0xff000000|int(p["seed"][1:],16))
     dark=p["mode"]=="dark"
     d=p[p["mode"]]
     values={}
-    for i,level in enumerate([43,37,32,26,21,15,9,5] if dark else [52,59,70,77,84,90,94,98]):
-        values["grey"+str(i+1)]=palette.color(seed,level,17 if seed.chroma>6 else 2,4)
-    for i,level in enumerate([96,91,85,77,69] if dark else [12,17,23,31,39]):
-        values["white"+str(i+1)]=palette.color(seed,level,10)
-    for i,value in enumerate(p["windows"][1:6]):
-        values["blue"+str(i+1)]=value
-    values.update(bg_window=d["surface"],bg_base=d["panel"],bg_preview=values["grey8"],
-                  primary=p["windows"][4],primary_light=p["windows"][3],primary_dark=p["windows"][5],
-                  list_item_bg_selected=d["selection"],list_item_bg_hover=values["grey4"],
+    # Extend the five shared backgrounds into Yami's eight neutral levels.
+    greys=[blend(d["border"],d["ink"],amount) for amount in (.30,.20,.10)]
+    greys.extend(d[k] for k in ("border","elevated","panel","surface","canvas"))
+    for i,value in enumerate(greys,1):
+        values["grey"+str(i)]=value
+    for i,amount in enumerate((0,.25,.5,.75,1),1):
+        values["white"+str(i)]=blend(d["ink"],d["muted"],amount)
+    for i,value in enumerate(p["windows"][1:6],1):
+        values["blue"+str(i)]=value
+    values.update(bg_window=d["surface"],bg_base=d["panel"],bg_preview=d["canvas"],
+                  primary=d["accent"],primary_light=p["windows"][2],primary_dark=p["windows"][5],
+                  list_item_bg_selected=d["selection"],list_item_bg_hover=d["accent_soft"],
                   palette_highlight=d["selection"],palette_highlightedText=d["ink"],
-                  palette_link=d["accent"],input_border_focus=d["accent"],button_border_focus=d["accent"],
-                  text=d["ink"],text_muted=d["secondary"],text_inactive=d["ink"])
-    return ("@OBSThemeMeta {\n    name: 'LakeTone';\n    id: 'local.laketone.Yami';\n"
-            "    extends: 'com.obsproject.Yami';\n    author: 'LakeTone';\n"
+                  palette_link=d["tertiary"],input_border_focus=d["accent"],button_border_focus=d["accent"],
+                  text=d["ink"],text_muted=d["secondary"],text_inactive=d["muted"])
+    return ("@OBSThemeMeta {\n    name: 'Inhue';\n    id: 'local.inhue.Yami';\n"
+            "    extends: 'com.obsproject.Yami';\n    author: 'Inhue';\n"
             "    dark: '"+str(dark).lower()+"';\n}\n\n@OBSThemeVars {\n"+
             "".join(f"    --{k}: {v};\n" for k,v in values.items())+"}\n")
 
@@ -112,33 +104,129 @@ def mintty(p):
 def idle(p):
     d=p[p["mode"]]
     b,f=d["surface"],d["ink"]
-    colors={"normal":(f,b),"keyword":(d["skill"],b),"builtin":(d["accent"],b),
+    colors={"normal":(f,b),"keyword":(d["tertiary"],b),"builtin":(d["accent"],b),
             "comment":(d["secondary"],b),"string":(d["added"],b),"definition":(d["accent"],b),
-            "hilite":(f,d["selection"]),"break":(b,d["skill"]),"hit":(b,d["accent"]),
-            "error":(b,d["removed"]),"context":(f,d["panel"]),
-            "linenumber":(d["secondary"],d["panel"]),"stdout":(d["accent"],b),
+            "hilite":(f,d["selection"]),"break":(b,d["warning"]),"hit":(b,d["accent"]),
+            "error":(b,d["removed"]),"context":(f,d["border"]),
+            "linenumber":(d["muted"],d["panel"]),"stdout":(d["info"],b),
             "stderr":(d["removed"],b),"console":(d["skill"],b)}
-    return ("[LakeTone]\n"+"".join(f"{k}-foreground = {fg}\n{k}-background = {bg}\n"
+    return ("[Inhue]\n"+"".join(f"{k}-foreground = {fg}\n{k}-background = {bg}\n"
             for k,(fg,bg) in colors.items())+"cursor-foreground = "+d["accent"]+"\n")
 
 def office(p):
-    colors=dict(dk1=p["dark"]["surface"],lt1="#FFFFFF",dk2=p["dark"]["panel"],lt2=p["light"]["panel"],
-                accent1=p["windows"][4],accent2=p["light"]["skill"],accent3=p["light"]["added"],
-                accent4=p["windows"][2],accent5=p["light"]["removed"],accent6=p["windows"][5],
-                hlink=p["light"]["accent"],folHlink=p["light"]["skill"])
+    d=p["light"]
+    colors=dict(dk1=p["dark"]["canvas"],lt1=d["canvas"],dk2=p["dark"]["panel"],lt2=d["panel"],
+                accent1=d["accent"],accent2=d["tertiary"],accent3=d["added"],
+                accent4=d["warning"],accent5=d["removed"],accent6=d["info"],
+                hlink=d["accent"],folHlink=d["skill"])
     return ('<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n'
-            '<a:clrScheme xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" name="LakeTone">\n'+
+            '<a:clrScheme xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" name="Inhue">\n'+
             "".join(f'  <a:{k}><a:srgbClr val="{v[1:]}"/></a:{k}>\n' for k,v in colors.items())+
             '</a:clrScheme>\n')
 
 def chromium(p):
     d=p[p["mode"]]
-    names={"frame":"surface","frame_inactive":"selection","toolbar":"panel","tab_text":"ink",
-           "tab_background_text":"secondary","bookmark_text":"ink","ntp_background":"surface",
+    names={"frame":"canvas","frame_inactive":"surface","toolbar":"panel","tab_text":"ink",
+           "tab_background_text":"secondary","bookmark_text":"ink","ntp_background":"canvas",
            "ntp_text":"ink","ntp_link":"accent","toolbar_button_icon":"accent",
-           "omnibox_background":"surface","omnibox_text":"ink","button_background":"selection"}
-    return {"manifest_version":3,"version":"1.0","name":"LakeTone",
+           "omnibox_background":"elevated","omnibox_text":"ink","button_background":"accent_soft"}
+    return {"manifest_version":3,"version":"1.0","name":"Inhue",
             "theme":{"colors":{k:list(rgb(d[v])) for k,v in names.items()}}}
+
+
+def native_scene(p):
+    """One local, content-addressed master. Never dereference a path supplied by a profile."""
+    import scene
+    if not p.get("scene"):
+        raise ValueError("missing scene")
+    root=t.DATA/"scenes"
+    if not root.is_absolute() or str(root).startswith("\\\\") or ".." in root.parts:
+        raise OSError("nonlocal scene cache")
+    path=scene.ensure_asset(p,root,size=(1440,900),variant="terminal")
+    if p.get("scene_asset") and Path(p["scene_asset"])!=path:
+        raise ValueError("inconsistent scene asset")
+    return path
+
+
+@lru_cache(maxsize=4)
+def _scene_uri(key):
+    """Prefer true colour, with a bounded indexed fallback for CSS surfaces."""
+    import scene
+    from PIL import Image
+    from io import BytesIO
+    from base64 import b64encode
+    # Recreate from the same recipe; never embed a path, a copied source picture
+    # or arbitrary bytes from a writable cache into a synced vault.
+    master=scene.render(json.loads(key),size=(1440,900),variant="terminal")
+    small=master.resize((960,600),Image.Resampling.LANCZOS)
+    buf=BytesIO()
+    small.save(buf,format="PNG",optimize=True)
+    if buf.tell()>620000:
+        # Pillow applies error diffusion when mapping to an explicit palette.
+        indexed=small.quantize(palette=small.quantize(colors=256),dither=Image.Dither.FLOYDSTEINBERG)
+        buf=BytesIO()
+        indexed.save(buf,format="PNG")
+    if len(buf.getvalue())>620000:
+        raise ValueError("CSS scene too large")
+    return 'url("data:image/png;base64,'+b64encode(buf.getvalue()).decode("ascii")+'")'
+
+
+def scene_uri(p):
+    keys=("seed","secondary","mode","style","scene","dark","light")
+    if not p.get("scene"):
+        raise ValueError("missing scene")
+    return _scene_uri(json.dumps({k:p.get(k) for k in keys},sort_keys=True,allow_nan=False))
+
+
+def export_chromium(p,folder):
+    """A local MV3 theme, never an installed extension. Publish PNG before manifest.
+
+    https://developer.chrome.com/docs/extensions/develop/ui/themes
+    """
+    from hashlib import sha256
+    if folder!=t.DATA/"Chromium" or t.linked(folder):
+        raise OSError("unsafe theme folder")
+    manifest=folder/"manifest.json"
+    if t.linked(manifest):
+        raise OSError("symbolic link")
+    old=manifest.read_bytes() if manifest.is_file() else None
+    data=chromium(p)
+    name=None
+    if p.get("scene"):
+        asset=native_scene(p)
+        raw=asset.read_bytes()
+        name="inhue-"+sha256(raw).hexdigest()+".png"
+        dest=folder/name
+        if t.linked(dest):
+            raise OSError("symbolic link")
+        if not dest.exists():
+            t.atomic(dest,raw,create_only=True)
+        if dest.stat().st_size!=len(raw) or dest.read_bytes()!=raw:
+            raise RuntimeError("浏览器图像已被手动修改")
+        data["version"]="1.2."+str(int(name[6:10],16))+"."+str(int(name[10:14],16))
+        data["theme"]["images"]={"theme_ntp_background":name}
+        data["theme"]["properties"]={"ntp_background_alignment":"center",
+                                       "ntp_background_repeat":"no-repeat"}
+    payload=(json.dumps(data,ensure_ascii=False,indent=2)+"\n").encode("utf-8")
+    if payload==old:
+        return
+    t.atomic(manifest,payload,old,create_only=old is None)
+    if manifest.read_bytes()!=payload:
+        raise OSError("manifest readback mismatch")
+    # Retire only the superseded, byte-identical generated copy in our own folder.
+    if old:
+        try:
+            before=json.loads(old)
+            prev=before["theme"]["images"]["theme_ntp_background"]
+            if (before.get("name")=="Inhue" and isinstance(prev,str) and prev!=name
+                    and re.fullmatch(r"inhue-[0-9a-f]{64}\.png",prev)):
+                path=folder/prev
+                if (not t.linked(path) and path.is_file() and path.stat().st_size<5_000_000
+                        and sha256(path.read_bytes()).hexdigest()==prev[6:-4]):
+                    path.unlink()
+        except (OSError,TypeError,ValueError,KeyError,RecursionError):
+            pass
+
 
 from adapter_base import BaseAdapter,register,REGISTRY,Adapter
 
@@ -197,11 +285,16 @@ class Windows(Builtin):
 class Git(Builtin):
     id="git"
 
+    def config(self):
+        return ROAM/"mintty/config"
+
+    def detect(self):
+        # Resident sessions require an existing user file. See Watcher.run.
+        return True
+
     def modify(self,edit,p,running):
-        base=ROAM/"mintty"
-        edit.owned("theme",base/"themes/LakeTone",mintty(p))
-        edit.item(base/"config","ThemeFile","LakeTone",create=True)
-        return "已写入主题"
+        import mintty_route
+        return mintty_route.modify(edit,p,running)
 
 @register
 class Obs(Builtin):
@@ -211,8 +304,9 @@ class Obs(Builtin):
 
     def modify(self,edit,p,running):
         base=ROAM/"obs-studio"
-        edit.owned("theme",base/"themes/LakeTone.ovt",obs(p))
-        edit.item(base/"user.ini","Theme","local.laketone.Yami","Appearance")
+        edit.owned("inhue",base/"themes/Inhue.ovt",obs(p))
+        edit.item(base/"user.ini","Theme","local.inhue.Yami","Appearance")
+        edit.retire("theme",base/"themes/LakeTone.ovt")
         return "已写入主题"
 
 @register
@@ -222,7 +316,7 @@ class Idle(Builtin):
     def modify(self,edit,p,running):
         base=USER/".idlerc"
         edit.section(base/"config-highlight.cfg",idle(p))
-        items=[("default","0"),("name","LakeTone")]
+        items=[("default","0"),("name","Inhue")]
         for key,value in items if edit.on else reversed(items):
             edit.item(base/"config-main.cfg",key,value,"Theme",True)
         return "已写入主题"
@@ -232,7 +326,9 @@ class Office(Builtin):
     id="office"
 
     def modify(self,edit,p,running):
-        edit.owned("office",ROAM/"Microsoft/Templates/Document Themes/Theme Colors/LakeTone.xml",office(p))
+        base=ROAM/"Microsoft/Templates/Document Themes/Theme Colors"
+        edit.owned("inhue",base/"Inhue.xml",office(p))
+        edit.retire("office",base/"LakeTone.xml")
         return "已添加至文档配色库"
 
 @register
@@ -252,7 +348,7 @@ class Flclash(Builtin):
     def modify(self,edit,p,running):
         path=ROAM/"com.follow/clash/shared_preferences.json"
         if "flclash.exe" in running:
-            return "等待应用自行退出"
+            return Result("等待应用自行退出",reason="WAIT_EXIT")
         edit.json_fields(path,{"themeProps.primaryColor":0xff000000|int(p["windows"][3][1:],16)},"flutter.config")
         return "已写入主色"
 
@@ -267,9 +363,18 @@ class Verge(Builtin):
         path=ROAM/"io.github.clash-verge-rev.clash-verge-rev/verge.yaml"
         if t.linked(path):
             raise OSError("symbolic link")
-        props=dict(primary_color=d["accent"],secondary_color=d["skill"],primary_text=d["ink"],
+        css=("body, #root { background-color: %(canvas)s !important; } "
+             "main { background-color: %(surface)s !important; } "
+             ".MuiPaper-root, aside { background-color: %(panel)s !important; "
+             "border-color: %(border)s !important; }" % d)
+        if edit.on and getattr(edit.m,"options",{}).get("scene_follow") and p.get("scene"):
+            surface=d["surface"]
+            css+=(f" main {{ background-image: linear-gradient({surface}99, {surface}cc), "
+                  f"{scene_uri(p)} !important; background-size: cover; background-position: center; "
+                  "background-attachment: fixed; }")
+        props=dict(primary_color=d["accent"],secondary_color=d["tertiary"],primary_text=d["ink"],
                    secondary_text=d["secondary"],success_color=d["added"],error_color=d["removed"],
-                   info_color=d["accent"],css_injection="body, #root, main { background-color: "+d["surface"]+" !important; } .MuiPaper-root, aside { background-color: "+d["panel"]+" !important; }")
+                   info_color=d["info"],css_injection=css)
         pattern=re.compile(r"(?m)^theme_setting:[^\r\n]*(?:\r?\n[ \t]+[^\r\n]*)*")
         mode=re.compile(r"(?m)^theme_mode:[^\r\n]+")
         previous=edit.m.state.get("verge/theme",{}).get("last")
@@ -288,7 +393,7 @@ class Verge(Builtin):
             return current
         def write(s,v):
             return pattern.sub(lambda m:v[1],mode.sub(lambda m:v[0],s,1),1)
-        if edit.on and "verge/theme" not in edit.m.state and read(path.read_text("utf-8-sig"))[1].strip()!="theme_setting: null":
+        if edit.on and not edit.adopting and "verge/theme" not in edit.m.state and read(path.read_text("utf-8-sig"))[1].strip()!="theme_setting: null":
             raise RuntimeError("已有独立主题")
         edit.patch("theme",path,read,write,["theme_mode: "+p["mode"],"theme_setting: "+json.dumps(props)])
         return "已写入主题"
@@ -317,7 +422,7 @@ class Chrome(Builtin):
     def modify(self,edit,p,running):
         path=LOCAL/"Google/Chrome/User Data/Default/Preferences"
         if "chrome.exe" in running:
-            return "等待浏览器退出"
+            return Result("等待浏览器退出",reason="WAIT_EXIT")
         edit.json_fields(path,{"browser.theme.follows_system_colors":True})
         return "已设置系统色联动"
 
@@ -330,15 +435,36 @@ class Powertoys(Builtin):
     def modify(self,edit,p,running):
         d=p[p["mode"]]
         base=LOCAL/"Microsoft/PowerToys"
-        fields={"zoneHighlightColor":p["windows"][3],"zoneColor":d["panel"],"zoneBorderColor":d["accent"],
+        fields={"zoneHighlightColor":d["accent"],"zoneColor":d["panel"],"zoneBorderColor":d["border"],
                 "zoneNumberColor":d["ink"],"layoutNameLabelTextColor":d["ink"],
-                "layoutNameLabelBackgroundColor":d["surface"],"systemTheme":False}
+                "layoutNameLabelBackgroundColor":d["elevated"],"systemTheme":False}
         edit.json_fields(base/"FancyZones/settings.json",{"properties.fancyzones_"+k+".value":v for k,v in fields.items()},suffix="zones")
-        edit.json_fields(base/"FindMyMouse/settings.json",{"properties.background_color.value":"#80"+p["dark"]["surface"][1:],
-                         "properties.spotlight_color.value":"#80"+p["light"]["panel"][1:]},suffix="mouse")
+        edit.json_fields(base/"FindMyMouse/settings.json",{"properties.background_color.value":"#80"+p["dark"]["panel"][1:],
+                         "properties.spotlight_color.value":"#80"+p["light"]["elevated"][1:]},suffix="mouse")
         return "已写入主题"
 
 def failure(exc):
+    import mintty_route
+    if isinstance(exc,mintty_route.Conflict):
+        if "部分完成" in str(exc):
+            return Result(str(exc),"partial","RECOVERY_REQUIRED")
+        reason=next((k for k in ("Background","ThemeFile","themes/Inhue","ThemeDark") if k in str(exc)),"CONFIG")
+        return Result(str(exc),"conflict","CONFLICT_"+reason)
+    if "readback" in str(exc):
+        return Result("失败 · 回读不一致","failed","READBACK")
+    if isinstance(exc,RuntimeError):
+        return Result(_label(exc),"conflict","CHANGED")
+    return Result(_label(exc),"failed","PERMISSION" if isinstance(exc,PermissionError) else
+                  "IO" if isinstance(exc,OSError) else "FORMAT")
+
+def _label(exc):
+    import mintty_route
+    if isinstance(exc,mintty_route.Conflict):
+        return str(exc)
+    if "readback" in str(exc):
+        return "失败 · 写后回读不一致"
+    if "同时被修改" in str(exc):
+        return "保留并发修改 · 请重新检测"
     if isinstance(exc,PermissionError):
         return "失败 · 权限受限"
     if isinstance(exc,RuntimeError) and "修改" in str(exc):
@@ -353,14 +479,38 @@ def failure(exc):
         return "失败 · 配置格式异常"
     return "失败 · "+type(exc).__name__
 
-def more(manager,p,options):
+def config_stamps(options):
+    """Cheap metadata for known file targets, independent of wallpaper changes."""
+    result={}
+    for name,plugin in REGISTRY.items():
+        if plugin.dynamic or not options.get(name):
+            continue
+        path=plugin.config()
+        if path is None:
+            continue
+        try:
+            if name=="git":
+                import mintty_route as mt
+                result[name]=tuple(mt.digest(mt.read(f)) for f in (*mt.locations(),path.parent/"themes/Inhue"))
+            elif t.linked(path):
+                result[name]="linked"
+            else:
+                st=path.stat()
+                result[name]=(st.st_mtime_ns,st.st_size,st.st_ino,t.fingerprint(path))
+        except (OSError,ValueError) as exc:
+            result[name]=type(exc).__name__
+    return result
+
+def more(manager,p,options,*,only=None):
     manager.options=options
     result={}
+    colors=p
     running={(proc.info["name"] or "").lower() for proc in psutil.process_iter(["name"])}
     for name,plugin in REGISTRY.items():
-        if plugin.dynamic:
+        if plugin.dynamic or (only is not None and name not in only):
             continue
-        enabled=bool(p and options.get(name,name not in ("codex","terminal","windows")))
+        # A narrow scene-only request never implies consent to edit any other app.
+        enabled=bool(p and options.get(name) is True and name not in options.get("excluded",()))
         owned=any(k==name or k.startswith(name+"/") for k in manager.state)
         if not enabled and not owned and not (name=="windows" and "app_mode" in manager.state):
             result[name]="已关闭"
@@ -369,9 +519,13 @@ def more(manager,p,options):
             if not owned and enabled and not plugin.detect():
                 result[name]="跳过符号链接" if plugin.config() and t.linked(plugin.config()) else "未找到配置"
                 continue
-            q=tailored(p or t.read_json(t.DATA/"palette.json",{}),name)
+            # A migrated ledger can be restored before any new palette is saved.
+            # Restore operations use their ledger values, never these placeholder colors.
+            if not colors:
+                colors=palette.scheme(dict(seed="#606060",mode="dark"))
+            q=tailored(colors,name)
             status=(plugin.apply if enabled else plugin.restore)(manager,q,running)
-            result[name]=status if enabled or status.startswith("等待") else "已关闭"
+            result[name]=status if enabled or proof(status).reason=="WAIT_EXIT" or proof(status).write in ("conflict","partial") or status=="保留手动修改，其余已恢复" else Result("已关闭","restored","RESTORED")
         except FileNotFoundError:
             result[name]="未找到配置"
         except Exception as err:

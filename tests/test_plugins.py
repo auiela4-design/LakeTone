@@ -1,15 +1,14 @@
 from pathlib import Path
-import tempfile,sys,unittest,json,tomllib,types
+import sys,unittest,json,tomllib,types
 from unittest.mock import patch
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]/"src"))
 import adapters as a,plugins,targets as t,discover,palette,yaml
 from PIL import Image
+from fixtures import fixture_folder
 
 class PluginCases(unittest.TestCase):
     def setUp(self):
-        tmp=tempfile.TemporaryDirectory()
-        self.addCleanup(tmp.cleanup)
-        self.root=b=Path(tmp.name)
+        self.root=b=self.enterContext(fixture_folder())
         for m in (patch.multiple(a,USER=b,LOCAL=b,ROAM=b),patch.object(t,"DATA",b/"data"),
                   patch.object(t,"high_contrast",return_value=False),patch("psutil.process_iter",return_value=[])):
             m.start()
@@ -22,13 +21,14 @@ class PluginCases(unittest.TestCase):
     def setup_files(self):
         b=self.root
         t.write_json(b/"obsidian/obsidian.json",{"vaults":{"local":{"path":str(b/"v")}}})
-        t.write_json(b/"v/.obsidian/appearance.json",{"enabledCssSnippets":["laketone"]})
+        t.write_json(b/"v/.obsidian/appearance.json",{"enabledCssSnippets":["inhue"]})
         files={
             "Typora/themes/base.user.css":".old { padding: 6px; }",
             ".wezterm.lua":"local config = {}\r\nreturn config\r\n",
             "alacritty/alacritty.toml":"[font]\nsize=14\n",
             "Everything/Everything.ini":"[Everything]\r\nnormal_background_color=#cccccc\r\noption=1\r\n",
-            "Notepad++/stylers.xml":'<NotepadPlus><GlobalStyles><WidgetStyle name="Default Style" fgColor="000000" bgColor="FFFFFF" /></GlobalStyles></NotepadPlus>'}
+            "Notepad++/stylers.xml":('<NotepadPlus><GlobalStyles><WidgetStyle name="Default Style" fgColor="000000" bgColor="FFFFFF" />'
+                                     '<WidgetStyle name="Current line background colour" bgColor="AAAAAA" /></GlobalStyles></NotepadPlus>')}
         for path,contents in files.items():
             t.atomic(b/path,contents)
         return files
@@ -43,10 +43,17 @@ class PluginCases(unittest.TestCase):
             self.assertTrue(obj.id and obj.description and obj.label)
         for path,raw in files.items():
             self.assertNotEqual((b/path).read_bytes(),raw.encode(),path)
-        css=b/"v/.obsidian/snippets/laketone.css"
-        self.assertIn("--background-primary",css.read_text())
-        self.assertEqual(t.read_json(b/"v/.obsidian/appearance.json",{}),{"enabledCssSnippets":["laketone"]})
-        self.assertIn("colors",tomllib.loads((b/"alacritty/alacritty.toml").read_text()))
+        css=b/"v/.obsidian/snippets/inhue.css"
+        d=self.p["dark"]
+        self.assertIn("--background-modifier-border: "+d["border"],css.read_text())
+        self.assertEqual(t.read_json(b/"v/.obsidian/appearance.json",{}),{"enabledCssSnippets":["inhue"]})
+        for name in ("Typora/themes/base.user.css",".wezterm.lua","alacritty/alacritty.toml"):
+            self.assertIn("Inhue begin",(b/name).read_text())
+            self.assertIn("Inhue end",(b/name).read_text())
+        search=tomllib.loads((b/"alacritty/alacritty.toml").read_text())["colors"]["search"]
+        self.assertEqual(search["focused_match"]["background"],d["tertiary"])
+        self.assertIn("selected_background_color="+d["accent_soft"],(b/"Everything/Everything.ini").read_text())
+        self.assertIn('bgColor="'+d["elevated"][1:]+'"',(b/"Notepad++/stylers.xml").read_text())
         self.scan(self.red,{},True)
         self.scan(self.p,{"excluded":list(entries)},True)
         self.assertFalse(css.exists())
@@ -63,7 +70,7 @@ class PluginCases(unittest.TestCase):
         b=self.root
         self.setup_files()
         path=b/"Typora/themes/base.user.css"
-        obs=b/"v/.obsidian/snippets/laketone.css"
+        obs=b/"v/.obsidian/snippets/inhue.css"
         t.atomic(obs,"existing")
         t.atomic(b/".wezterm.lua","return { font_size=13 }")
         entries=self.scan(self.p,{},True)
@@ -75,6 +82,31 @@ class PluginCases(unittest.TestCase):
         self.assertEqual(path.read_bytes(),after)
         self.assertEqual(obs.read_text(),"existing")
         self.assertEqual((b/".wezterm.lua").read_text(),"return { font_size=13 }")
+
+    def test_legacy_blocks_and_snippet(self):
+        b=self.root
+        files=self.setup_files()
+        old=b/"v/.obsidian/snippets/laketone.css"
+        key=plugins.Target(old).key
+        t.write_json(b/"v/.obsidian/appearance.json",{"enabledCssSnippets":["laketone"]})
+        m=t.Manager()
+        a.Adapter(m,key,self.p).owned("snippet",old,"/* LakeTone */")
+        path=b/"Typora/themes/base.user.css"
+        block="\n/* LakeTone begin */\nbody {}\n/* LakeTone end */\n"
+        t.atomic(path,path.read_text()+block)
+        m.save(plugins.Target(path).key+"/block",None,block)
+
+        result=self.scan(self.p,{},True)
+        self.assertIn("启用 inhue",result[key]["status"])
+        self.assertFalse(old.exists())
+        self.assertTrue(old.with_name("inhue.css").is_file())
+        self.assertNotIn("LakeTone",path.read_text())
+        self.assertEqual(path.read_text().count("Inhue begin"),1)
+        self.scan(self.p,{"excluded":[key]},True)
+        self.assertFalse(old.with_name("inhue.css").exists())
+        self.scan(None,{},True)
+        self.assertEqual(path.read_text(),files["Typora/themes/base.user.css"])
+        self.assertEqual(t.Manager().state,{})
 
     def test_profiles_and_exports(self):
         for root,name in (("Google/Chrome","Default"),("Microsoft/Edge","Default"),("Microsoft/Edge","Profile 3"),
@@ -95,9 +127,52 @@ class PluginCases(unittest.TestCase):
         self.scan(self.red,{},True)
         out=discover.parse(path.read_text())[discover.FIELD]
         self.assertEqual(len([k for k in out if k.startswith("terminal.ansi")]),16)
-        self.assertIn("tab.hoverBackground",out)
+        d=self.red["dark"]
+        for role,selectors in {
+            "canvas":"activityBar.background titleBar.activeBackground", "surface":"editor.background terminal.background",
+            "panel":"sideBar.background statusBar.background tab.inactiveBackground",
+            "elevated":"input.background dropdown.background editorWidget.background",
+            "border":"widget.border input.border dropdown.border panel.border sideBar.border tab.border",
+            "muted":"editorLineNumber.foreground input.placeholderForeground tab.inactiveForeground",
+            "accent_soft":"tab.hoverBackground list.hoverBackground","tertiary":"badge.background",
+        }.items():
+            for selector in selectors.split():
+                self.assertEqual(out[selector],d[role],selector)
+        self.assertEqual(out["terminal.ansiBrightMagenta"],palette.terminal(self.red)["brightPurple"])
         self.scan(None,{},True)
         self.assertEqual(discover.parse(path.read_text())[discover.FIELD],prev)
+
+    def test_discovered_terminal_upgrade_and_restore(self):
+        path=a.LOCAL/"Packages/OtherTerminal/LocalState/settings.json"
+        profile=discover.Profile("OtherTerminal","terminal",path)
+        original={"defaultProfile":"x","profiles":{"list":[],"defaults":{"padding":"4","colorScheme":"User"}},
+                  "schemes":[{"name":"User"}]}
+        legacy={"name":"LakeTone","blue":"#112233"}
+        for update,conflict in ((False,False),(True,False),(True,True)):
+            with self.subTest(update=update,conflict=conflict):
+                obj=json.loads(json.dumps(original))
+                obj["profiles"]["defaults"]["colorScheme"]="LakeTone"
+                obj["schemes"].append(legacy)
+                local={"name":"Inhue","blue":"#010203"}
+                if conflict:
+                    obj["schemes"].append(local)
+                t.write_json(path,obj)
+                t.Manager().save(profile.key,
+                    dict(scheme=None,colorScheme="User",hadDefaults=True,hadSchemes=True),
+                    dict(scheme=legacy,colorScheme="LakeTone",hadDefaults=True,hadSchemes=True))
+                if update:
+                    status=self.scan(self.p,{},True)[profile.key]["status"]
+                    if conflict:
+                        self.assertIn("同名",status)
+                        self.assertEqual(t.read_json(path,{}),obj)
+                    else:
+                        doc=t.read_json(path,{})
+                        self.assertEqual(doc["profiles"]["defaults"]["colorScheme"],"Inhue")
+                        self.assertEqual(doc["schemes"],[{"name":"User"},palette.terminal(self.p)])
+                self.scan(None,{},True)
+                expected=[{"name":"User"},local] if conflict else [{"name":"User"}]
+                self.assertEqual(t.read_json(path,{}),dict(original,schemes=expected))
+                self.assertEqual(t.Manager().state,{})
 
     def test_busy_apps_are_not_written(self):
         self.setup_files()

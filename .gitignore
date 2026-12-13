@@ -8,6 +8,7 @@ env/
 
 # Build & packaging outputs
 build/
+.build/
 dist/
 *.spec
 *.log

@@ -1,6 +1,7 @@
 """Field-level transactional edits shared by built-in adapters and plugins."""
 import re
 import json
+from copy import deepcopy
 from abc import ABC,abstractmethod
 import targets as t
 
@@ -35,8 +36,9 @@ class Adapter:
         self.name=name
         self.p=p
         self.on=p is not None
+        self.adopting=self.on and name in getattr(manager,"adopt",())
 
-    def patch(self,suffix,path,read,replace,target,create=False):
+    def patch(self,suffix,path,read,replace,target,create=False,*,exclusive=False,limit=None):
         k=self.name+"/"+suffix
         rec=self.m.state.get(k)
         if not self.on and not rec:
@@ -49,23 +51,23 @@ class Adapter:
         if not exists and not self.on:
             self.m.forget(k)
             return
+        if exists and (not path.is_file() or path.stat().st_size>(limit or 4_000_000)):
+            raise ValueError("unsafe configuration size")
         raw=path.read_bytes() if exists else b""
         text=raw.decode("utf-8-sig")
         old=read(text)
         if self.on:
             if old==target:
+                if not rec or rec["last"]!=target:
+                    self.m.save(k,old,target)
                 return
-            if rec and old!=rec["last"] and old!=rec["original"]:
-                raise RuntimeError("设置已被其他程序修改")
-            if not rec and create and exists and suffix in ("theme","office","snippet"):
+            if not rec and exclusive and exists and not self.adopting:
                 raise RuntimeError("同名主题已存在")
+            if rec and old!=rec["last"] and not self.adopting:
+                raise RuntimeError("设置已被其他程序修改")
             result=replace(text,target)
             if read(result)!=target:
                 raise ValueError("写入前校验未通过")
-            self.m.save(k,old,target)
-            if not exists:
-                self.m.state[k]["created"]=True
-                self.m.flush()
         else:
             if old!=rec["last"]:
                 if old==rec["original"]:
@@ -73,19 +75,49 @@ class Adapter:
                     return
                 raise RuntimeError("设置已被其他程序修改")
             result=replace(text,rec["original"])
-        if not self.on and rec.get("created") and not result.strip():
+        if not self.on and rec.get("created") and not result:
             if t.linked(path) or path.read_bytes()!=raw:
                 raise RuntimeError("设置文件同时被修改")
             path.unlink()
         else:
             if not exists and path.exists():
                 raise RuntimeError("设置文件已被创建")
-            t.atomic(path,t.encode(raw,result),raw if exists else None,create_only=not exists)
+            payload=t.encode(raw,result)
+            if limit is not None and len(payload)>limit:
+                raise ValueError("setting exceeds restore limit")
+            prior=deepcopy(rec)
+            journaled=False
+            try:
+                if self.on:
+                    # Journal all fields, including creation, in a single durable write.
+                    self.m.state[k]=dict(rec or {"original":old},last=target)
+                    if not exists:
+                        self.m.state[k]["created"]=True
+                    self.m.flush()
+                    journaled=True
+                t.atomic(path,payload,raw if exists else None,create_only=not exists)
+            except Exception:
+                if self.on:
+                    # A failed replacement must not lose the last restorable receipt.
+                    if prior is None:
+                        self.m.state.pop(k,None)
+                    else:
+                        self.m.state[k]=prior
+                    if journaled:
+                        self.m.flush()
+                raise
+            if (t.linked(path) or path.read_bytes()!=payload or
+                    read(payload.decode("utf-8-sig"))!=(target if self.on else rec["original"])):
+                raise OSError("settings readback mismatch")
         if not self.on:
             self.m.forget(k)
 
     def owned(self,suffix,path,code):
-        self.patch(suffix,path,lambda s:s,lambda s,v:v,code,True)
+        self.patch(suffix,path,lambda s:s,lambda s,v:v,code,True,exclusive=True)
+
+    def retire(self,suffix,path):
+        """Restore an old generated file only under its original ledger key."""
+        Adapter(self.m,self.name,None).owned(suffix,path,"")
 
     def item(self,path,field,code,section=None,create=False):
         line=re.compile(r"(?mi)^[ \t]*"+re.escape(field)+r"[ \t]*=[^\r\n]*(?:\r?\n|$)")
@@ -99,6 +131,8 @@ class Adapter:
             return header.end(),header.end()+next_section.start() if next_section else len(text)
         def read(text):
             a,b=area(text)
+            if a>=0 and len(line.findall(text,a,b))>1:
+                raise ValueError("duplicate field")
             m=line.search(text,a,b) if a>=0 else None
             return m.group(0).rstrip("\r\n") if m else None
         def write(text,v):
@@ -117,13 +151,20 @@ class Adapter:
         self.patch(field,path,read,write,field+"="+code,create)
 
     def section(self,path,code):
-        pattern=re.compile(r"(?ms)^\[LakeTone\]\r?\n.*?(?=^\[|\Z)")
+        rec=self.m.state.get(self.name+"/highlight")
+        legacy=rec and rec["last"].startswith("[LakeTone]")
+        headers="Inhue"
+        if legacy:
+            headers=r"(?:Inhue|LakeTone)" if self.on else "LakeTone"
+        pattern=re.compile(r"(?ms)^\["+headers+r"\]\r?\n.*?(?=^\[|\Z)")
         def read(s):
-            m=pattern.search(s)
-            return m.group(0).rstrip() if m else None
+            matches=pattern.findall(s)
+            if len(matches)>1:
+                raise RuntimeError("同名主题已存在")
+            return matches[0].rstrip() if matches else None
         def replace(s,v):
             if pattern.search(s):
-                return pattern.sub((v+"\n" if v else ""),s)
+                return pattern.sub(lambda _:(v+"\n" if v else ""),s,1)
             return (s.rstrip()+"\n\n" if s.strip() else "")+v+"\n"
         self.patch("highlight",path,read,replace,code.rstrip(),True)
 
@@ -169,4 +210,3 @@ class Adapter:
                 result+="\n"
             return result.replace("\n","\r\n") if "\r\n" in text else result
         self.patch(suffix,path,read,write,fields)
-

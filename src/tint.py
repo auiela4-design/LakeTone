@@ -1,12 +1,12 @@
-"""Click-through per-window colour wash, owned and painted only by LakeTone."""
+"""Click-through per-window colour wash, owned and painted only by Inhue."""
 import ctypes as c
 from ctypes import wintypes as w
+from hashlib import sha256
 import logging
 import os
 import time
 import psutil
 import palette
-import adapters
 import overlay
 import targets
 from frames import handle_pid, SKIP
@@ -45,13 +45,16 @@ create=api(u,"CreateWindowExW",P,D,w.LPCWSTR,w.LPCWSTR,D,I,I,I,I,P,P,P,P)
 close=api(u,"DestroyWindow",I,P)
 monitor=api(u,"MonitorFromWindow",P,P,D)
 get_info=api(u,"GetMonitorInfoW",I,P,P)
+foreground=api(u,"GetForegroundWindow",P)
+shell_window=api(u,"GetShellWindow",P)
+get_affinity=api(u,"GetWindowDisplayAffinity",I,P,c.POINTER(D))
 class Monitor(c.Structure):
     _fields_=[("size",D),("area",R),("work",R),("flags",D)]
 class Class(c.Structure):
     _fields_=[("style",D),("proc",wnd_proc),("cbClsExtra",I),("cbWndExtra",I),
               ("instance",P),("icon",P),("cursor",P),("bg",P),
               ("menu",w.LPCWSTR),("name",w.LPCWSTR)]
-_CLASS="LakeTone.Passive.Wash"
+_CLASS=overlay.WINDOW_CLASS
 @wnd_proc
 def dispatch(h,msg,wp,lp):
     if msg==0x84:
@@ -115,11 +118,14 @@ class Layer:
             close(self.h)
             self.h=None
 
-    def place(self,h,box,color,strength):
+    def place(self,h,box,color,strength,scene_image=None):
         corners=overlay.radius(h,bool(maximized(h)))
         paint_key=(color,box[2:],strength,self.mode,corners)
         if paint_key!=self.color:
-            overlay.upload(self.h,box,color,self.mode,strength,corners)
+            if scene_image is None:
+                overlay.upload(self.h,box,color,self.mode,strength,corners)
+            else:
+                overlay.upload_scene_overlay(self.h,box,scene_image,self.mode,strength,corners)
         reference=prev(h,3)  # GW_HWNDPREV, never raise above unrelated windows
         already=reference==self.h
         top=bool(style(h,-20)&8)
@@ -158,13 +164,12 @@ def normalize(name):
     return "".join(ch for ch in name.lower().removesuffix(".exe") if ch.isalnum())
 
 def appcolor(p,ident):
-    q=adapters.tailored(p,ident)
-    # Use the application's own hue. Mixing a pale accent and a muted
-    # selection first used to produce a near-grey layer at low opacity.
-    seed=adapters.Hct.from_int(0xff000000|int(q["light"]["accent"][1:],16))
-    chroma=4 if seed.chroma<10 else min(82,seed.chroma*1.27)
-    return (adapters.palette.color(seed,55,chroma,-5),
-            adapters.palette.color(palette.hct(q["light"]["skill"]),34,chroma*.93,2))
+    """Keep the sky hue, restrain bright skies and fade into the shared soft accent."""
+    d=p[p["mode"]]
+    end=d["accent_soft"]
+    sky=palette.hct(p.get("atmosphere",{}).get("top_glow",end))
+    tone=sky.tone*.65+palette.hct(end).tone*.35
+    return palette.color(sky,tone,min(sky.chroma,16)),end
 
 def window_style(name,cls,flags,extended):
     if flags&0x40000000 or extended&(0x20|0x08000000) or cls in BLOCKED_CLASSES:
@@ -193,8 +198,7 @@ def inspect_window(h):
     if flags&0x40000000:
         return
     cls=c.create_unicode_buffer(200)
-    get_class(h,cls,200)
-    if cls.value in BLOCKED_CLASSES:
+    if not get_class(h,cls,200) or cls.value in BLOCKED_CLASSES:
         return
     pid=handle_pid(h)
     if not pid or pid==os.getpid():
@@ -211,16 +215,146 @@ def inspect_window(h):
         return
     return pid,name
 
+def frame_asset(p):
+    """Only accept the generated, content-addressed Terminal PNG for this theme."""
+    import scene
+    from PIL import Image
+    size = (1440,900)
+    inputs = {k:p.get(k) for k in ("seed","secondary","mode","style","scene","dark","light")}
+    key = scene._digest([scene._VERSION,inputs,size,"terminal"])
+    path = (targets.DATA/"scenes"/f"inhue-{key}.png").absolute()
+    if (not p.get("scene") or str(path) != p.get("scene_asset") or targets.linked(path)
+            or not path.is_file() or path.stat().st_size > 8_000_000):
+        raise ValueError("场景图片未就绪")
+    try:
+        with Image.open(path,formats=["PNG"]) as image:
+            if (image.mode != "RGB" or image.size != size or image.info.get("recipe") != key
+                    or sha256(image.tobytes()).hexdigest() != image.info.get("pixels")):
+                raise ValueError("场景图片校验失败")
+            return image.copy()
+    except Image.DecompressionBombError as exc:
+        raise ValueError("场景图片超出尺寸限制") from exc
+
+
+def clear_desktop(h,box,outer,own):
+    """Fail closed unless the exterior bands are free of all other windows.
+
+    Return a desktop anchor, *not* the foreground window: the passive
+    matte belongs at desktop depth, below neighbouring apps. Never raise
+    this layer to the foreground if the shell cannot be identified.
+    """
+    shell = shell_window()
+    shell_pid = shell and handle_pid(shell)
+    if not shell_pid:
+        return None
+    x,y,w,hgt = box
+    a,b,ow,oh = outer
+    desktop = []
+    safe = [True]
+    @enum_proc
+    def visit(other,_):
+        try:
+            if other in (h,own) or not visible(other) or minimized(other):
+                return True
+            hidden = D()
+            if get_attr(other,14,c.byref(hidden),4)==0 and hidden.value:
+                return True
+            r = R()
+            if not get_rect(other,c.byref(r)):
+                safe[0] = False
+                return False
+            if (r.right <= r.left or r.bottom <= r.top or r.right <= a or r.left >= a+ow
+                    or r.bottom <= b or r.top >= b+oh):
+                return True
+            if handle_pid(other)==shell_pid:
+                cls = c.create_unicode_buffer(160)
+                get_class(other,cls,160)
+                if cls.value in ("Progman","WorkerW"):
+                    if r.left <= a and r.top <= b and r.right >= a+ow and r.bottom >= b+oh:
+                        desktop.append(other)
+                    return True
+            if r.left >= x and r.top >= y and r.right <= x+w and r.bottom <= y+hgt:
+                return True  # No intersection with any visible band.
+        except (OSError,ValueError):
+            pass
+        safe[0] = False
+        return False
+    if not enum(visit,0) or not safe[0] or not desktop:
+        return None
+    return desktop[0]
+
+
+def frame_plan(h,pid,name,box,strength,own=None):
+    """Only normal foreground windows have a candidate exterior frame.
+
+    No content capture, window titles, new hooks, target style changes,
+    focus changes or topmost placement. Unverifiable protection, geometry
+    or z-order means no frame, not a fallback wash on the client.
+    """
+    if foreground()!=h:
+        return None,"切到前台后检查外框"
+    if maximized(h):
+        return None,"最大化时隐藏外框"
+    flags,ext = style(h,-16),style(h,-20)
+    if (name in SKIP or name in AVOID or name in NATIVE or prev(h,4)
+            or flags & (0x80000000|0x40000000|0x08000000)
+            or flags & 0x00C00000 != 0x00C00000
+            or ext & (0x08|0x80|0x20|0x08000000|0x200000)
+            or inspect_window(h)!=(pid,name)):
+        return None,"仅支持普通主窗口"
+    affinity,cloaked = D(),D()
+    if (not get_affinity(h,c.byref(affinity)) or affinity.value or
+            get_attr(h,14,c.byref(cloaked),4)!=0 or cloaked.value):
+        return None,"窗口受保护或状态未知"
+    r = R()
+    if (get_attr(h,9,c.byref(r),c.sizeof(r))!=0 or
+            (r.left,r.top,r.right-r.left,r.bottom-r.top)!=box):
+        return None,"窗口边界待确认"
+    mi = Monitor(size=c.sizeof(Monitor))
+    screen = monitor(h,0)
+    if not screen or not get_info(screen,c.byref(mi)):
+        return None,"显示区域待确认"
+    pad = min(40,max(5,round(strength*(overlay.dpi(h) or 96)/96)))
+    x,y,w,hgt = box
+    outer = x-pad,y-2*pad,w+2*pad,hgt+3*pad
+    workspace = mi.work
+    if (x-pad < workspace.left or x+w+pad > workspace.right or
+            y-2*pad < workspace.top or y+hgt+pad > workspace.bottom or
+            outer[2]*outer[3] > 10_000_000):
+        return None,"窗口周边空间不足"
+    desktop = clear_desktop(h,box,outer,own)
+    if not desktop:
+        return None,"周边有遮挡或桌面不可确认"
+    return (outer,pad,desktop),""
+
+
+class Matte(Layer):
+    """Upload hidden, validate again, then insert immediately above desktop."""
+    def place_at_desktop(self,h,plan):
+        outer,_,desktop = plan
+        anchor = prev(desktop,3)
+        if foreground()!=h or not anchor or style(anchor,-20)&8:
+            return False
+        if anchor!=self.h:
+            # SWP_NOOWNERZORDER | SWP_SHOWWINDOW | SWP_NOACTIVATE
+            if not position(self.h,anchor,*outer,0x0250):
+                raise c.WinError(c.get_last_error())
+        return (foreground()==h and visible(self.h) and not style(self.h,-20)&8
+                and prev(desktop,3)==self.h)
+
+
 class Tint:
     """Called only by Tk's GUI thread. Keeps no title, contents or screenshot."""
     def __init__(self):
         self.tracked={}
         self.layers={}
         self.entries={"window/"+name:name for name in ("chrome.exe","msedge.exe","antigravity.exe","qq.exe")}
-        self.colors={}
+        self.colors=None
         self.key=None
         self.next_scan=0
         self.counts={}
+        self.framed={}
+        self.reasons={}
         self.moving=set()
         self.event_driven=False
         self.issues=set()
@@ -228,8 +362,10 @@ class Tint:
         self.retry={}
         self.classes={}
         self.blocked=False
+        self.asset_key=self.asset_image=None
 
     def reset(self):
+        self.asset_key=self.asset_image=None
         for layer in self.layers.values():
             layer.dispose()
         self.layers.clear()
@@ -237,6 +373,8 @@ class Tint:
         self.classes.clear()
         self.next_scan=0
         self.counts={}
+        self.framed={}
+        self.reasons={}
         self.failures={}
         self.retry.clear()
 
@@ -265,6 +403,29 @@ class Tint:
             classes[h]=cls.value
         self.classes=classes
 
+    def place_frame(self,h,pid,name,box,p,strength):
+        layer=self.layers.get(h)
+        plan,reason=frame_plan(h,pid,name,box,strength,layer.h if layer else None)
+        if not plan:
+            return reason
+        outer,pad,desktop=plan
+        key=(p.get("scene_asset"),outer,pad,desktop,pid)
+        if layer is None or not isinstance(layer,Matte) or layer.color!=key:
+            if layer:
+                self.layers.pop(h).dispose()
+            asset=frame_asset(p)
+            layer=self.layers[h]=Matte()
+            layer.mode="scene"
+            overlay.upload_scene(layer.h,outer,asset,pad)
+            layer.color=key
+            # Decoding and uploading can outlast a focus, position or monitor change.
+            check,reason=frame_plan(h,pid,name,box,strength,layer.h)
+            if check!=plan:
+                return reason or "显示区域变化，待重试"
+        if not layer.place_at_desktop(h,plan):
+            return "桌面层级变化，待重试"
+        return ""
+
     def step(self,p,options,discovered):
         self.blocked=targets.high_contrast()
         if not p or options.get("paused") or self.blocked:
@@ -273,7 +434,7 @@ class Tint:
 
         signature=palette.signature(p)
         if self.key!=signature:
-            self.colors.clear()
+            self.colors=appcolor(p,None)
             self.key=signature
         now=time.monotonic()
         if now>=self.next_scan:
@@ -285,22 +446,37 @@ class Tint:
         active=set()
         counts={}
         failures={}
+        reasons={}
+        framed={}
+        asset_key=None
+        for h,layer in list(self.layers.items()):
+            if isinstance(layer,Matte) and (h!=foreground() or self.moving):
+                self.layers.pop(h).dispose()
         for h,(pid,name) in list(self.tracked.items()):
-            if handle_pid(h)!=pid:
+            if name in SKIP or name in AVOID or handle_pid(h)!=pid:
                 continue
             if h in self.classes and not window_style(name,self.classes[h],style(h,-16),style(h,-20)):
                 continue
-            box=bounds(h)
-            if not box or (name not in PARTIAL and normalize(name) in matched):
-                continue
             ident="window/"+name
-            if ident not in self.colors:
-                self.colors[ident]=appcolor(p,ident)
+            mode,strength=settings(options,ident)
+            scene_mode=mode=="scene"
+            box=bounds(h)
+            if not box:
+                if scene_mode and h==foreground():
+                    reasons[ident]="全屏、隐藏或窗口过小"
+                continue
+            if not scene_mode and name not in PARTIAL and normalize(name) in matched:
+                continue
             self.entries[ident]=name
             counts.setdefault(ident,0)
-            mode,strength=settings(options,ident)
-            if h in self.moving or mode=="frame_only" or ident in ids or not options.get("tint",True) or not options.get(PARTIAL.get(name),True):
+            if (h in self.moving or mode=="frame_only" or ident in ids or not options.get("tint",True)
+                    or (not scene_mode and not options.get(PARTIAL.get(name),True))):
                 self.retry.pop(h,None)
+                continue
+            if scene_mode and options.get("tint") is not True:
+                continue
+            if scene_mode and (self.moving or h!=foreground()):
+                reasons.setdefault(ident,"移动时隐藏外框" if self.moving else "切到前台后检查外框")
                 continue
             blocked=self.retry.get(h)
             if blocked and blocked[0]==pid and now<blocked[1]:
@@ -311,20 +487,45 @@ class Tint:
                 failures[ident]="达到 32 个窗口上限"
                 continue
             try:
+                if scene_mode:
+                    reason=self.place_frame(h,pid,name,box,p,strength)
+                    if reason:
+                        reasons[ident]=reason
+                    else:
+                        framed[ident]=1
+                        counts[ident]+=1
+                        active.add(h)
+                    continue
+                if isinstance(self.layers.get(h),Matte):
+                    self.layers.pop(h).dispose()
                 if h not in self.layers:
                     self.layers[h]=Layer()
                 layer=self.layers[h]
                 layer.mode=mode
-                layer.place(h,box,self.colors[ident],strength)
+                if mode in ("scene_ambient","scene_wash"):
+                    if asset_key is None:
+                        path=p.get("scene_asset")
+                        if not path:
+                            raise ValueError("场景图片未就绪")
+                        key=(path,os.stat(path).st_mtime_ns)
+                        if key!=self.asset_key:
+                            self.asset_image=frame_asset(p)
+                            self.asset_key=key
+                        asset_key=key
+                    layer.place(h,box,asset_key,strength,self.asset_image)
+                else:
+                    layer.place(h,box,self.colors,strength)
                 if not visible(layer.h) or prev(h,3)!=layer.h:
                     failures[ident]="窗口层级变化，正在重试"
                     continue
                 active.add(h)
                 counts[ident]+=1
-            except OSError as exc:
-                code=getattr(exc,"winerror",None) or exc.errno
+            except (OSError,ValueError,psutil.Error) as exc:
+                code=getattr(exc,"winerror",None) or getattr(exc,"errno",None)
                 denied=code==5 or isinstance(exc,PermissionError)
                 reason="权限受限，未叠色" if denied else "暂时无法叠色，正在重试"
+                if scene_mode:
+                    reason="无法显示场景外框，稍后重试"
                 failures[ident]=reason
                 # Avoid creating/destroying an HWND on every frame for restricted windows.
                 self.retry[h]=(pid,now+(30 if denied else 2),reason)
@@ -334,4 +535,6 @@ class Tint:
         for h in set(self.layers)-active:
             self.layers.pop(h).dispose()
         self.counts=counts
+        self.framed=framed
+        self.reasons={key:value for key,value in reasons.items() if key not in framed}
         self.failures=failures

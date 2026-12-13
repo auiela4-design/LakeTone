@@ -1,7 +1,6 @@
 """Windows integration tests. All adapters point to temporary fixtures."""
 from pathlib import Path
 from copy import deepcopy
-import tempfile
 import sys
 import unittest
 from unittest.mock import patch
@@ -14,6 +13,10 @@ sys.path.insert(0,str(Path(__file__).resolve().parents[1]/"src"))
 from PIL import Image
 import palette as p
 import targets as t
+if __package__:
+    from .fixtures import fixture_folder
+else:
+    from fixtures import fixture_folder
 import adapters as a
 import sync
 
@@ -28,9 +31,7 @@ def contrast(x,y):
 
 class ThemeTest(unittest.TestCase):
     def setUp(self):
-        tmp=tempfile.TemporaryDirectory()
-        self.addCleanup(tmp.cleanup)
-        self.base=b=Path(tmp.name)
+        self.base=b=self.enterContext(fixture_folder())
         self.reg={("Console","ScreenColors"):[4,7],(t.PERSONAL,"AppsUseLightTheme"):[4,1]}
         self.initial=deepcopy(self.reg)
         def put(k,n,v):
@@ -68,6 +69,29 @@ class ThemeTest(unittest.TestCase):
         self.assertFalse(any(x.startswith("失败") for x in result.values()),result)
         return result
 
+    def test_equal_targets_and_one_shot_adopt(self):
+        m=t.Manager()
+        key=t.ACC+"|AccentColorMenu"
+        m.registry("windows",{key:t.dw(1)})
+        self.reg[t.ACC,"AccentColorMenu"]=t.dw(2)
+        m.registry("windows",{key:t.dw(2)})
+        self.assertEqual(t.Manager().state["windows"]["last"][key],t.dw(2))
+        path=self.base/"fixture.ini"
+        t.atomic(path,"Color=before\n")
+        edit=a.Adapter(m,"fixture",self.blue)
+        edit.item(path,"Color","blue")
+        t.atomic(path,"Color=red\n")
+        edit.item(path,"Color","red")
+        self.assertEqual(t.Manager().state["fixture/Color"]["last"],"Color=red")
+        verge=a.REGISTRY["verge"].config()
+        t.atomic(verge,"theme_mode: system\ntheme_setting: {custom: true}\n")
+        opts={"verge":True}
+        self.assertIn("已有",m.sync(self.blue,opts,only={"verge"})["verge"])
+        m.sync(self.blue,opts,only={"verge"},adopt={"verge"})
+        self.assertIn("custom",m.state["verge/theme"]["original"][1])
+        t.atomic(verge,"theme_mode: system\ntheme_setting: {manual: true}\n")
+        self.assertIn("保留",m.sync(self.red,opts,only={"verge"})["verge"])
+
     def test_hue_changes_without_brightness_switch(self):
         self.assertEqual("dark",self.red["mode"])
         self.assertEqual(self.blue["mode"],self.red["mode"])
@@ -80,15 +104,19 @@ class ThemeTest(unittest.TestCase):
             for mood in ("light","dark"):
                 self.assertLess(max(a.rgb(seed[mood]["accent"]))-min(a.rgb(seed[mood]["accent"])),28)
 
-    def test_contrast_and_variation(self):
+    def test_shared_palette_across_all_apps(self):
         for palette in (self.blue,self.red):
-            for name in a.LABELS:
+            for name in (*a.LABELS,"auto/new-ide","window/custom.exe","unknown"):
+                self.assertIs(a.tailored(palette,name),palette)
                 for mode in ("dark","light"):
                     d=a.tailored(palette,name)[mode]
                     self.assertGreaterEqual(contrast(d["ink"],d["surface"]),10)
                     self.assertGreaterEqual(contrast(d["accent"],d["surface"]),4.5)
                     self.assertGreaterEqual(contrast(d["ink"],d["selection"]),4.5)
-        self.assertNotEqual(a.tailored(self.blue,"terminal")["dark"],self.blue["dark"])
+            t.export(palette)
+            themes=t.read_json(t.DATA/"themes.json",{})
+            self.assertEqual(set(themes),set(a.LABELS))
+            self.assertTrue(all(d==palette[palette["mode"]] for d in themes.values()))
 
     def test_two_wallpapers_and_restore(self):
         original=t.CONFIG.read_bytes()
@@ -96,12 +124,12 @@ class ThemeTest(unittest.TestCase):
         self.assertEqual(first["obs"],"已写入主题")
         self.assertEqual(self.reg[t.PERSONAL,"AppsUseLightTheme"],[4,0])
         self.assertEqual(len(bytes.fromhex(self.reg[t.ACC,"AccentPalette"][1])),32)
-        self.assertEqual(len(ET.parse(self.base/"Microsoft/Templates/Document Themes/Theme Colors/LakeTone.xml").getroot()),12)
-        oldobs=(self.base/"obs-studio/themes/LakeTone.ovt").read_text()
+        self.assertEqual(len(ET.parse(self.base/"Microsoft/Templates/Document Themes/Theme Colors/Inhue.xml").getroot()),12)
+        oldobs=(self.base/"obs-studio/themes/Inhue.ovt").read_text()
         self.sync(self.red)
-        self.assertNotEqual(oldobs,(self.base/"obs-studio/themes/LakeTone.ovt").read_text())
+        self.assertNotEqual(oldobs,(self.base/"obs-studio/themes/Inhue.ovt").read_text())
         self.assertEqual(t.config_slice(t.CONFIG.read_text())["appearanceDarkChromeTheme"]["accent"],self.red["dark"]["accent"])
-        self.assertEqual(t.term_slice(t.TERMINAL.read_text())["scheme"],"LakeTone")
+        self.assertEqual(t.term_slice(t.TERMINAL.read_text())["scheme"],"Inhue")
         self.assertEqual(t.read_json(t.TERMINAL,{})["profiles"]["defaults"]["padding"],"4")
         self.assertEqual(json.loads(t.read_json(self.base/"com.follow/clash/shared_preferences.json",{})["flutter.config"])["x"],2)
         self.sync(None)
@@ -109,7 +137,7 @@ class ThemeTest(unittest.TestCase):
         self.assertEqual(t.CONFIG.read_bytes(),original)
         self.assertEqual(t.term_slice(t.TERMINAL.read_text())["scheme"],"Legacy")
         self.assertEqual(self.initial,self.reg)
-        for path in ("obs-studio/themes/LakeTone.ovt","mintty/config",".idlerc/config-main.cfg",".idlerc/config-highlight.cfg"):
+        for path in ("obs-studio/themes/Inhue.ovt","mintty/config",".idlerc/config-main.cfg",".idlerc/config-highlight.cfg"):
             self.assertFalse((self.base/path).exists(),path)
         self.assertEqual(t.read_json(self.base/".gemini/config/config.json",{}),{"userSettings":{"themeMode":"THEME_MODE_LIGHT"}})
 
@@ -192,6 +220,19 @@ class ThemeTest(unittest.TestCase):
             self.assertEqual(commit.call_args.args[0]["seed"],self.blue["candidates"][2])
             w.change("option",("style","muted"))
             self.assertEqual(commit.call_args.args[0]["style"],"muted")
+            for key in ("atmosphere","temperature","mean_chroma","contrast_level"):
+                self.assertEqual(commit.call_args.args[0][key],self.blue[key])
+
+    def test_startup_uses_only_inhue(self):
+        legacy=(sync.RUN,"LakeTone")
+        self.reg[legacy]=[1,"unrelated"]
+        self.assertFalse(sync.autostart())
+        sync.startup(True)
+        self.assertTrue(sync.autostart())
+        self.assertEqual(self.reg[sync.RUN,"Inhue"][1],sync.launch_cmd())
+        sync.startup(False)
+        self.assertNotIn((sync.RUN,"Inhue"),self.reg)
+        self.assertEqual(self.reg[legacy],[1,"unrelated"])
 
     def test_real_watcher_state_machine(self):
         class MockFrames:

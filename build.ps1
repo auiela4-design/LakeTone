@@ -18,10 +18,15 @@ $libdir=& $Python -c "import materialyoucolor,pathlib;print(pathlib.Path(materia
 if ($LASTEXITCODE) { throw "Install requirements.txt first" }
 $extra=@()
 if (Test-Path -LiteralPath $libdir) { $extra+=@("--add-binary","$libdir\*.dll;materialyoucolor.libs") }
-& $Python -m PyInstaller --onefile --windowed --noconfirm --noupx --name LakeTone --icon "$src\laketone.ico" --workpath "$Scratch\obj" --specpath $Scratch --distpath $Destination --hidden-import pystray._win32 --add-binary "$probe;." @extra "$src\main.py"
+$versionFile=Join-Path $Scratch "Inhue-version.txt"
+& $Python -B -X utf8 "$PSScriptRoot\tools\release_info.py" $versionFile
+if ($LASTEXITCODE) { throw "Version resource generation failed" }
+& $Python -m PyInstaller --version-file $versionFile --onefile --windowed --noconfirm --noupx --name Inhue --icon "$src\inhue.ico" --workpath "$Scratch\obj" --specpath $Scratch --distpath $Destination --hidden-import pystray._win32 --add-binary "$probe;." @extra "$src\main.py"
 if ($LASTEXITCODE) { throw "PyInstaller build failed" }
 
-$exe=Join-Path $Destination "LakeTone.exe"
+$exe=Join-Path $Destination "Inhue.exe"
+$info=(Get-Item -LiteralPath $exe).VersionInfo
+if ($info.ProductVersion -ne "1.3.0" -or $info.FileVersion -ne "1.3.0") { throw "Incorrect Windows version metadata" }
 if ($Verify) {
     $test=Start-Process -FilePath $exe -ArgumentList "--self-test" -WindowStyle Hidden -PassThru -Wait
     if ($test.ExitCode -ne 0) { throw "Packaged self-test failed: $($test.ExitCode)" }

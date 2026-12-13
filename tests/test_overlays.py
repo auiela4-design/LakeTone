@@ -30,6 +30,25 @@ class LayerTests(unittest.TestCase):
         self.assertEqual(wash[-1][12*4+3],41)
         self.assertEqual(wash[15][3],41)
 
+    def test_scene_pixels(self):
+        image=o.Image.new("RGB",(60,20),"red")
+        image.paste("blue",(0,0,19,20))
+        data=C.create_string_buffer(20*20*4)
+        with patch.object(o,"dib") as dib,patch.object(o,"update",return_value=True):
+            dib.return_value.__enter__.return_value=(0,C.addressof(data))
+            for mode in ("scene_ambient","scene_wash"):
+                o.upload_scene_overlay(1,(0,0,20,20),image,mode,20,6)
+                self.assertEqual(data.raw[:4],bytes(4))
+                self.assertEqual(data.raw[40:44],bytes((0,0,51,51)))
+                alpha=data.raw[43::80]
+                if mode=="scene_ambient":
+                    f=1-6/(19*.65)
+                    self.assertEqual(alpha[6],round(51*f*f*(3-2*f)))
+                    self.assertFalse(any(alpha[13:]))
+                else:
+                    self.assertEqual(set(alpha),{51})
+                    self.assertEqual(data.raw[800:804],bytes((0,0,51,51)))
+
     def test_update_real_invisible_layer(self):
         h=tint.make()
         try:

@@ -2,14 +2,17 @@
 import ctypes as C
 import json
 import os
+import shutil
 import tempfile
+from contextlib import contextmanager
+from uuid import uuid4
 import tomllib
 import winreg
 from pathlib import Path
 import tomlkit
 import palette
 
-HOME = Path(os.environ["LOCALAPPDATA"])/"LakeTone"
+HOME = Path(os.environ["LOCALAPPDATA"])/"Inhue"
 DATA = HOME/"data"
 CONFIG = Path(os.environ.get("CODEX_HOME", Path.home()/".codex"))/"config.toml"
 TERMINAL = Path(os.environ["LOCALAPPDATA"])/"Packages/Microsoft.WindowsTerminal_8wekyb3d8bbwe/LocalState/settings.json"
@@ -18,7 +21,7 @@ ACC = r"Software\Microsoft\Windows\CurrentVersion\Explorer\Accent"
 PERSONAL = r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize"
 DESK = r"Control Panel\Desktop"
 FIELDS = {"appearanceTheme","appearanceDarkChromeTheme","appearanceLightChromeTheme"}
-DEFAULT = {"tint_mode":"ambient","window_options":{},"style":"balanced","candidate":0,"desktop_sample":False,"mode":"dark","prefer_engine":True, "windows":True, "codex":True,
+DEFAULT = {"scene_follow":False,"tint_mode":"ambient","window_options":{},"style":"balanced","candidate":0,"desktop_sample":False,"mode":"dark","prefer_engine":True, "windows":True, "codex":True,
            "terminal":True, "frames":True, "paused":False,
            "discover":True, "tint":True,"strength":16,"excluded":[],"app_mode":True}
 
@@ -27,8 +30,61 @@ def read_json(path, default):
         return default
     return json.loads(path.read_text("utf-8-sig"))
 
+def fingerprint(path,limit=2_000_000):
+    from hashlib import blake2s
+    if linked(path) or path.stat().st_size>limit:
+        return None
+    with path.open("rb") as f:
+        return blake2s(f.read(limit+1),digest_size=16).digest()
+
 def linked(path):
+    if str(path).startswith("\\\\") or ".." in path.parts:
+        return True
     return any(p.is_symlink() or p.is_junction() for p in (path,*path.parents))
+
+@contextmanager
+def temporary_folder(parent=None):
+    """Use the parent directory's inherited Windows ACL, including sandbox access."""
+    folder=Path(parent or tempfile.gettempdir())/(".inhue-"+uuid4().hex)
+    folder.mkdir()
+    try:
+        yield folder
+    finally:
+        if folder.exists():
+            shutil.rmtree(folder)
+
+def migrate_legacy():
+    """Publish preferences and the restore ledger together on the first normal run."""
+    legacy=HOME.parent/"LakeTone"/"data"
+    if DATA.exists() or not legacy.is_dir():
+        return False
+    if linked(legacy) or linked(DATA):
+        raise OSError("symbolic link")
+    HOME.mkdir(parents=True,exist_ok=True)
+    # Derived palettes and status caches refer to obsolete roles. Regenerate those.
+    with temporary_folder(HOME) as staged:
+        for name in ("options.json","original.json"):
+            source=legacy/name
+            if linked(source):
+                raise OSError("symbolic link")
+            if not source.exists():
+                continue
+            data=read_json(source,None)
+            if not isinstance(data,dict):
+                raise ValueError(f"无效的旧版配置 {name}")
+            write_json(staged/name,data)
+        try:
+            staged.rename(DATA)  # Windows refuses to overwrite a concurrent first run.
+        except FileExistsError:
+            return False
+    return True
+
+def replace_existing(path, name):
+    """Replace a file while retaining its Windows ACLs."""
+    replace=C.WinDLL("kernel32",use_last_error=True).ReplaceFileW
+    replace.argtypes=[C.c_wchar_p,C.c_wchar_p,C.c_wchar_p,C.c_uint,C.c_void_p,C.c_void_p]
+    if not replace(str(path),name,None,0,None,None):
+        raise C.WinError(C.get_last_error())
 
 def atomic(path, data, before=None, *, create_only=False):
     if linked(path):
@@ -37,7 +93,7 @@ def atomic(path, data, before=None, *, create_only=False):
     payload = data if isinstance(data, bytes) else data.encode("utf-8")
     if before is not None and payload == before:
         return
-    fd, name = tempfile.mkstemp(dir=path.parent, prefix=".laketone-", suffix=".tmp")
+    fd, name = tempfile.mkstemp(dir=path.parent, prefix=".inhue-", suffix=".tmp")
     try:
         with os.fdopen(fd, "wb") as f:
             f.write(payload)
@@ -49,12 +105,12 @@ def atomic(path, data, before=None, *, create_only=False):
             raise RuntimeError("设置文件同时被修改，将在下次同步时重试")
         # Use the Win32 replacement call for existing files to retain their ACLs.
         if before is not None:
-            replace=C.WinDLL("kernel32",use_last_error=True).ReplaceFileW
-            replace.argtypes=[C.c_wchar_p,C.c_wchar_p,C.c_wchar_p,C.c_uint,C.c_void_p,C.c_void_p]
-            if not replace(str(path),name,None,0,None,None):
-                raise C.WinError(C.get_last_error())
+            replace_existing(path,name)
         elif create_only:
-            os.rename(name,path)  # Windows refuses to overwrite on rename.
+            if os.name=="nt":
+                os.rename(name,path)  # Windows refuses to overwrite on rename.
+            else:
+                os.link(name,path)  # POSIX rename would silently clobber a concurrent creator.
         else:
             os.replace(name,path)
     finally:
@@ -63,16 +119,95 @@ def atomic(path, data, before=None, *, create_only=False):
 def write_json(path, obj):
     atomic(path, json.dumps(obj,ensure_ascii=False, indent=2)+"\n")
 
+def prepare_resident():
+    """Fresh installs export artwork, but do not opt the user into external writes.
+
+    Called after legacy migration, never for the gallery, --quit or --self-test.
+    Preserve existing settings and ownership receipts without rewriting them.
+    """
+    import adapters
+    path=DATA/"options.json"
+    if any(linked(DATA/name) for name in ("options.json","original.json","status.json","sync.log")):
+        raise OSError("linked app data")
+    if path.exists():
+        choices=read_json(path,None)
+        if not isinstance(choices,dict):
+            raise ValueError("invalid preferences")
+        for key in (*adapters.LABELS,"scene_follow","tint","discover","app_mode","paused","desktop_sample",
+                    "prefer_engine","restore_pending"):
+            if key in choices and not isinstance(choices[key],bool):
+                raise ValueError("invalid switch")
+        if not isinstance(choices.get("excluded",[]),list) or not all(
+                isinstance(k,str) for k in choices.get("excluded",[])):
+            raise ValueError("invalid exclusions")
+        for key in ("locations","chosen","obsidian_vaults"):
+            if not isinstance(choices.get(key,{}),dict):
+                raise ValueError("invalid scope")
+        for entry in choices.get("locations",{}).values():
+            if not isinstance(entry,dict) or not isinstance(entry.get("folder"),str):
+                raise ValueError("invalid custom path")
+        if not isinstance(choices.get("window_options",{}),dict):
+            raise ValueError("invalid window preferences")
+    if (DATA/"original.json").exists():
+        ledger=read_json(DATA/"original.json",None)
+        if not isinstance(ledger,dict) or not all(isinstance(v,dict) for v in ledger.values()):
+            raise ValueError("invalid backup")
+    if not path.exists():
+        options=dict(DEFAULT,**{key:False for key in adapters.LABELS})
+        options.update(tint=False,discover=False,app_mode=False,style="vibrant")
+        # A previous build may have receipts even without a preferences file.
+        # Never initiate its restoration without a deliberate action.
+        options["paused"]=(DATA/"original.json").exists()
+        atomic(path,json.dumps(options,ensure_ascii=False,indent=2)+"\n",create_only=True)
+
+
 def prefs():
     import adapters
-    opts=dict(DEFAULT, **read_json(DATA/"options.json",{}))
+    saved=read_json(DATA/"options.json",None)
+    opts=dict(DEFAULT, **(saved or {}))
     opts.pop("apps",None)
     for name in adapters.LABELS:
         opts.setdefault(name,True)
+    if saved is not None:
+        # A partially specified or older preference file is not opt-in for a
+        # newly added adapter. Pause if an omitted switch has an older receipt.
+        missing={k for k in (*adapters.LABELS,"tint","discover","app_mode") if k not in saved}
+        opts.update({key:False for key in missing})
+        if missing:
+            ledger=read_json(DATA/"original.json",{})
+            if any(key.split("/")[0] in missing or
+                   ("discover" in missing and key.startswith(("auto/","plugin/"))) for key in ledger):
+                opts["paused"]=True
     return opts
 
+def detecting(options):
+    """Picture routes and palette discovery are independent permissions."""
+    return bool(options.get("scene_follow") or options.get("discover",True))
+
+
+def routes(options):
+    """Compute effective routes without turning automatic consent into manual consent."""
+    if "terminal" in options.get("excluded",()):
+        return dict(options,terminal=False)
+    if options.get("scene_follow") and "terminal" not in options.get("excluded",()):
+        return dict(options,terminal=True)
+    return options
+
+
+def terminal_choice(options,enabled):
+    """A deliberate opt-out survives master off/on, wallpaper changes and restarts."""
+    excluded=set(options.get("excluded",()))
+    if enabled:
+        excluded.discard("terminal")
+    else:
+        excluded.add("terminal")
+    options["excluded"]=sorted(excluded)
+    if not enabled or not options.get("scene_follow"):
+        options["terminal"]=bool(enabled)
+
+
 def encode(raw, text):
-    return (b"\xef\xbb\xbf" if raw.startswith(b"\xef\xbb\xbf") else b"")+text.encode("utf-8")
+    return text.encode("utf-8-sig" if raw.startswith(b"\xef\xbb\xbf") else "utf-8")
 
 def inline(d):
     node = tomlkit.inline_table()
@@ -119,26 +254,15 @@ def edit_codex(text, target):
         raise ValueError("其他配置可能发生变化，已取消写入")
     return result
 
-def term_slice(text):
-    cfg=json.loads(text)
+def term_slice(text, name="Inhue"):
+    from discover import parse
+    cfg=parse(text)
     defaults=cfg["profiles"].get("defaults",{})
+    matches=[s for s in cfg.get("schemes",[]) if s.get("name")==name]
+    if len(matches)>1:
+        raise ValueError("重复的终端配色方案")
     return {"scheme":defaults.get("colorScheme"),
-            "own":next((s for s in cfg.get("schemes",[]) if s.get("name")=="LakeTone"),None)}
-
-def edit_terminal(text, target):
-    cfg=json.loads(text)
-    defaults=cfg["profiles"].setdefault("defaults",{})
-    if target["scheme"] is None:
-        defaults.pop("colorScheme",None)
-    else:
-        defaults["colorScheme"]=target["scheme"]
-    schemes=cfg.setdefault("schemes",[])
-    schemes[:]=[s for s in schemes if s.get("name")!="LakeTone"]
-    if target["own"] is not None:
-        schemes.append(target["own"])
-    newline="\r\n" if "\r\n" in text else "\n"
-    result=json.dumps(cfg,ensure_ascii=False, indent=4).replace("\n",newline)
-    return result+(newline if text.endswith("\n") else "")
+            "own":next(iter(matches),None)}
 
 def high_contrast():
     class HC(C.Structure):
@@ -200,6 +324,7 @@ def broadcast():
 
 class Manager:
     def __init__(self):
+        self.adopt=frozenset()
         self.file=DATA/"original.json"
         if linked(self.file):
             raise OSError("symbolic link")
@@ -232,11 +357,14 @@ class Manager:
             values={k:v for k,v in rec["original"].items() if current[k]==rec["last"].get(k)}
         else:
             if rec:
-                if any(k in rec["last"] and v not in (rec["last"][k],rec["original"].get(k)) for k,v in current.items()):
+                owner="windows" if name=="app_mode" else name
+                if owner not in self.adopt and any(
+                        k in rec["last"] and v not in (values[k],rec["last"][k],rec["original"].get(k))
+                        for k,v in current.items()):
                     raise RuntimeError("颜色已被手动修改")
                 for k,v in current.items():
                     rec["original"].setdefault(k,v)
-            if current!=values or not rec:
+            if current!=values or not rec or rec["last"]!=values:
                 self.save(name,current,values)
         for k,v in values.items():
             if current[k]!=v:
@@ -249,16 +377,19 @@ class Manager:
         rec=self.state.get(name)
         if p is None and not rec:
             return
-        path, extract, edit=(CONFIG,config_slice,edit_codex) if name=="codex" else (TERMINAL,term_slice,edit_terminal)
+        path=CONFIG if name=="codex" else TERMINAL
         if not path.is_file():
             if rec:
                 raise FileNotFoundError("原设置文件已移走")
             return "未安装"
         if linked(path):
             raise OSError("跳过符号链接")
+        if name=="terminal":
+            import terminal_theme
+            return terminal_theme.apply(self,name,path,p)
         raw=path.read_bytes()
         text=raw.decode("utf-8-sig")
-        current=extract(text)
+        current=config_slice(text)
         if p is None:
             target=dict(current)
             for k,v in rec["last"].items():
@@ -268,52 +399,71 @@ class Manager:
                     else:
                         target.pop(k,None)
         else:
-            if rec and current not in (rec["last"],rec["original"]):
+            target=codex_values(p,current)
+            if current==target:
+                if not rec or rec["last"]!=target:
+                    self.save(name,current,target)
+                return
+            if rec and current!=rec["last"] and name not in self.adopt:
                 return "保留手动修改，未覆盖"
-            target=codex_values(p,current) if name=="codex" else {"scheme":"LakeTone","own":palette.terminal(p)}
         if current!=target:
-            result=edit(text,target)
-            if extract(result)!=target:
+            result=edit_codex(text,target)
+            updated=config_slice(result)
+            if updated!=target:
                 raise ValueError("配色校验失败")
-            if p is not None:
-                self.save(name,current,target)
-            atomic(path,encode(raw,result),raw)
+            from copy import deepcopy
+            prior=deepcopy(rec)
+            try:
+                if p is not None:
+                    self.save(name,current,target)
+                atomic(path,encode(raw,result),raw)
+            except Exception:
+                if p is not None:
+                    if prior is None:
+                        self.state.pop(name,None)
+                    else:
+                        self.state[name]=prior
+                    self.flush()
+                raise
+            if config_slice(path.read_bytes().decode("utf-8-sig"))!=target:
+                raise OSError("settings readback mismatch")
         if p is None:
             self.forget(name)
 
-    def sync(self, p, options):
+    def sync(self, p, options, *, only=None, adopt=()):
         import adapters
         if p is not None and high_contrast():
             raise RuntimeError("系统已启用高对比度，暂停同步")
-        status=adapters.more(self,p,options)
+        try:
+            self.adopt=frozenset(adopt) if p is not None else frozenset()
+            status=adapters.more(self,p,options,only=only)
+        finally:
+            self.adopt=frozenset()
         if self.notify:
             broadcast()
             self.notify=False
         return status
 
-def export(p):
+def export(p, *, browser=True):
     import adapters
     write_json(DATA/"palette.json",p)
     atomic(DATA/"palette.css",palette.css(p))
-    write_json(DATA/"terminal.json",palette.terminal(adapters.tailored(p,"terminal")))
-    write_json(DATA/"Chromium"/"manifest.json",adapters.chromium(p))
-    write_json(DATA/"themes.json",{k:adapters.tailored(p,k)[p["mode"]] for k in adapters.LABELS})
+    write_json(DATA/"terminal.json",palette.terminal(p))
+    if browser:
+        adapters.export_chromium(p,DATA/"Chromium")
+    d=p[p["mode"]]
+    write_json(DATA/"themes.json",{k:d for k in adapters.LABELS})
     import discover
     import yaml
     for mode in ("light","dark"):
         write_json(DATA/("vscode-"+mode+".json"),{discover.FIELD:discover.editor_colors(dict(p,mode=mode))})
-    d=p[p["mode"]]
-    base={"scheme":"LakeTone "+p.get("style","balanced"),"author":"LakeTone"}
-    # Base00-07 are a tonal ramp. 08-0F are semantic syntax slots.
-    dark=p["mode"]=="dark"
-    main=palette.hct(p["seed"])
-    def ramp(tone):
-        return palette.color(main,tone if dark else 100-tone,min(14,main.chroma))
-    def syntax(hue):
-        return palette.readable(palette.color(main,76 if dark else 36,46,hue-main.hue),[d["surface"]],4.5)
-    slots=[d["surface"],d["panel"],d["selection"],ramp(51),d["secondary"],d["ink"],
-           ramp(97),ramp(100),d["removed"],syntax(55),syntax(95),d["added"],
-           syntax(193),d["accent"],d["skill"],syntax(29)]
+    base={"scheme":"Inhue "+p.get("style","balanced"),"author":"Inhue"}
+    # Base00-07 cover backgrounds, comments and foregrounds, 08-0F syntax.
+    ink=palette.hct(d["ink"])
+    highlights=(98,100) if p["mode"]=="dark" else (6,0)
+    slots=[d[k] for k in ("canvas","panel","selection","muted","secondary","ink")]
+    slots.extend(palette.color(ink,tone,ink.chroma) for tone in highlights)
+    slots.extend(d[k] for k in ("removed","tertiary","warning","added","info","accent","skill","secondary"))
     base.update({f"base{i:02X}":value[1:] for i,value in enumerate(slots)})
     atomic(DATA/"base16.yaml",yaml.safe_dump(base,sort_keys=False))
     def token(value):

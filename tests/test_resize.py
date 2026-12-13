@@ -9,14 +9,58 @@ import tkinter as tk
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]/"src"))
 import main
 
+class StartupTest(TestCase):
+    def test_migration_precedes_log_directory_creation(self):
+        with patch.object(sys,"argv",["Inhue.exe","--resident"]),patch("main.instance",return_value=1),\
+             patch("main.t.migrate_legacy") as migrate,patch("main.t.prepare_resident"),patch("main.sync.configure_log",side_effect=StopIteration):
+            with self.assertRaises(StopIteration):
+                main.main()
+            migrate.assert_called_once_with()
+
+    def test_failed_migration_stops_before_writing_preferences(self):
+        with patch.object(sys,"argv",["Inhue.exe","--resident"]),patch("main.instance",return_value=1),\
+             patch("main.t.migrate_legacy",side_effect=ValueError("original.json")),\
+             patch("main.messagebox.showerror") as error,patch("main.sync.configure_log") as log:
+            main.main()
+            log.assert_not_called()
+            self.assertEqual(error.call_args.args[0],"入画 · Inhue")
+            self.assertIn("original.json",error.call_args.args[1])
+
+    def test_control_paths_skip_migration(self):
+        with patch("main.t.migrate_legacy") as migrate,patch("main.sync.configure_log") as log,\
+             patch("main.instance",return_value=None),patch("main.k32"),patch("main.smoke") as smoke:
+            for args in (["--self-test"],["--quit"],["--resident"]):
+                with patch.object(sys,"argv",["Inhue.exe",*args]):
+                    main.main()
+            smoke.assert_called_once_with()
+            migrate.assert_not_called()
+            log.assert_not_called()
+
+    def test_named_events(self):
+        with patch("main.k32") as kernel,patch("main.C.get_last_error",return_value=0):
+            main.instance()
+            main.stop_event()
+            self.assertEqual([c.args[-1] for c in kernel.CreateEventW.call_args_list],
+                             [r"Local\Inhue.v1.Show",r"Local\Inhue.v2.Stop"])
+
+    def test_self_test_isolates_export_even_on_failure(self):
+        before=main.t.DATA
+        def fail_export(p):
+            self.assertNotEqual(main.t.DATA,before)
+            self.assertTrue(main.t.DATA.is_dir())
+            raise OSError("offline export failed")
+        with patch("main.t.export",side_effect=fail_export):
+            with self.assertRaisesRegex(OSError,"offline export failed"):
+                main.smoke()
+        self.assertEqual(main.t.DATA,before)
+
 class ResizeTest(TestCase):
     def setUp(self):
         self.root=tk.Tk()
         self.root.withdraw()
         self.addCleanup(self.root.destroy)
-        colors=dict(main.DEFAULT_COLORS,added="#79DEC0")
-        p=dict(seed="#224C92",dark=colors,light=colors,mode="dark",windows=["#123456"]*7)
-        state=dict(palette=p,source="Wallpaper Engine",path=str(Path(main.__file__).with_name("laketone.ico")),
+        p=main.palette.palette(main.Image.new("RGB",(24,24),"#224C92"))
+        state=dict(palette=p,source="Wallpaper Engine",path=str(Path(main.__file__).with_name("inhue.ico")),
                    title="Galaxy Lake",time="12:34:56")
         options={key:True for key in main.adapters.LABELS}
         options.update(paused=False,prefer_engine=True,mode="dark")
@@ -46,15 +90,51 @@ class ResizeTest(TestCase):
                     self.assertGreaterEqual(min(x,y),0)
                     self.assertLessEqual(x2,width)
                     self.assertLessEqual(y2,self.w.page_pixels)
-                    self.assertEqual(len(self.w.areas),27 if self.w.settings else 32)
+                    self.assertEqual(len(self.w.areas),(24 if self.w.settings else 29)+len(main.overlay.MODES))
                     for j,(a,b,c,d,_) in enumerate(self.w.areas):
                         for e,f,g,h,_ in self.w.areas[j+1:]:
                             self.assertTrue(a+c<=e or e+g<=a or b+d<=f or f+h<=b)
 
+    def test_brand_atmosphere_and_harmony(self):
+        self.assertEqual(self.root.title(),main.dialogs.PRODUCT)
+        p=self.w.state["palette"]
+        canvas=self.w.canvas
+        for mode in ("dark","light"):
+            p["mode"]=mode
+            d=p[mode]
+            self.size(804,678)
+            self.assertEqual(canvas.cget("bg"),d["canvas"])
+            texts=[canvas.itemcget(i,"text") for i in canvas.find_all() if canvas.type(i)=="text"]
+            self.assertIn(main.palette.MODES[mode]+" · "+p["atmosphere"]["label"],texts)
+            with patch.object(self.w,"box") as box:
+                self.w.harmony(0,0,110,10)
+            self.assertEqual([(c.args[2],c.args[5]) for c in box.call_args_list],
+                             [(30,d["canvas"]),(30,d["surface"]),(18,d["accent_soft"]),
+                              (12,d["secondary"]),(6,d["accent"]),(4,d["tertiary"])])
+
+    def test_identical_app_chips(self):
+        self.w.wash.entries={"window/app.exe":"Example"}
+        self.w.state["discovered"]={"plugin/a":{"name":"Typora","kind":"plugin","status":"重开生效"}}
+        for automatic,count in ((False,len(main.adapters.LABELS)),(True,2)):
+            self.w.automatic=automatic
+            self.size(750,500)
+            canvas=self.w.canvas
+            fills=[canvas.itemcget(i,"fill") for i in canvas.find_withtag("chip")]
+            self.assertEqual(fills,[self.w.d[k] for k in ("accent","tertiary","surface")]*count)
+
+    def test_paused_migration_without_cached_palette(self):
+        self.w.state={"options":dict(self.w.state["options"],paused=True),"startup":False}
+        self.size(400,320)
+        canvas=self.w.canvas
+        self.assertEqual(canvas.cget("bg"),main.DEFAULT_COLORS["canvas"])
+        self.assertFalse(canvas.find_withtag("chip"))
+        texts=[canvas.itemcget(i,"text") for i in canvas.find_all() if canvas.type(i)=="text"]
+        self.assertIn("已暂停同步",texts)
+
     def test_reflow_and_clicks(self):
         self.size(440,440)
         self.assertGreater(self.w.page_pixels,440)
-        self.assertEqual(self.w.areas[15][0],self.w.areas[22][0])
+        self.assertEqual(self.w.areas[12+len(main.overlay.MODES)][0],self.w.areas[19+len(main.overlay.MODES)][0])
         self.w.canvas.yview_moveto(1)
         offset=self.w.canvas.canvasy(0)
         self.assertGreater(offset,0)
@@ -64,14 +144,14 @@ class ResizeTest(TestCase):
         self.size(1550,900)
         self.assertEqual(self.w.page_pixels,900)
         self.assertEqual(self.w.canvas.canvasy(0),0)
-        self.assertEqual(self.w.areas[15][1],self.w.areas[22][1])
+        self.assertEqual(self.w.areas[12+len(main.overlay.MODES)][1],self.w.areas[19+len(main.overlay.MODES)][1])
 
     def test_auto_page(self):
         self.w.automatic=True
         self.w.wash.entries={"window/app%d.exe"%i:"App %d"%i for i in range(26)}
         for size in [(400,320),(804,678),(1550,900)]:
             self.size(*size)
-            self.assertEqual(len(self.w.areas),76)
+            self.assertEqual(len(self.w.areas),76+len(main.overlay.MODES))
             x,y,x2,y2=self.w.canvas.bbox("all")
             self.assertLessEqual(x2,size[0])
             self.assertLessEqual(y2,self.w.page_pixels)
@@ -123,4 +203,5 @@ class ResizeTest(TestCase):
                     self.assertTrue(x+w<=a or a+u<=x or y+h<=b or b+v<=y)
         for dlg in (main.dialogs.override(self.w,"window/qq.exe","QQ"),main.dialogs.browser(self.w)):
             self.assertTrue(dlg.winfo_exists())
+            self.assertTrue(dlg.title().endswith("入画 · Inhue"))
             dlg.destroy()
